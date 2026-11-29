@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         98堂/色花堂 搜索过滤
 // @namespace    local.sehuatang-search-filter
-// @version      0.2.0
+// @version      0.2.1
 // @description  在 sehuatang.org / sehuatang.net 搜索结果列表中按板块、关键字规则隐藏条目（默认屏蔽「求片问答悬赏区」），并可在过滤后自动读取后续分页补足本页条数（仅同源分页请求，遵守站点翻页冷却）。右侧悬浮按钮+设置面板，规则保存在本机。
 // @author       Jerry
 // @match        *://sehuatang.org/*
@@ -31,7 +31,10 @@
   var BAR2_ID = 'shf-bar2';
   var SETTINGS_KEY = 'sehuatang-search-filter.settings.v1';
   var SETTINGS_VERSION = 1;
-  var BOARD_HREF_RE = /forum-(\d+)-\d+\.html/; // 板块链接 forum-<fid>-<page>.html
+  var BOARD_HREF_RES = [
+    /forum-(\d+)-\d+\.html/,                      // 游客模板：SEO 静态链接 forum-<fid>-<page>.html
+    /mod=forumdisplay&(?:amp;)?fid=(\d+)/         // 登录模板：动态链接 forum.php?mod=forumdisplay&fid=<fid>
+  ];
   var COOLDOWN_RE = /请\s*(\d+)\s*秒后再试/;    // 站点翻页冷却提示
   var HARD_MAX_PAGES = 200;                     // 单次补位绝对上限（防失控）
   var DEFAULT_REFILL = { enabled: true, intervalMs: 4000, maxPages: 0 }; // maxPages 0 = 读满为止
@@ -145,8 +148,10 @@
     var as = li.querySelectorAll('a');
     for (var i = 0; i < as.length; i++) {
       var href = as[i].getAttribute('href') || '';
-      var m = href.match(BOARD_HREF_RE);
-      if (m) return { fid: m[1], name: as[i].textContent.trim() };
+      for (var j = 0; j < BOARD_HREF_RES.length; j++) {
+        var m = href.match(BOARD_HREF_RES[j]);
+        if (m) return { fid: m[1], name: as[i].textContent.trim() };
+      }
     }
     return null;
   }
@@ -194,7 +199,7 @@
 
   /* ========== 跨页补位 ========== */
   var refill = { running: false, waiting: false, cooldownTimer: null, userStopped: false, stopReq: false,
-                 page: 0, added: 0, readPages: 0, cooldownFails: 0, status: '' };
+                 page: 0, added: 0, readPages: 0, cooldownFails: 0, status: '', resumable: false };
   var lastFetchAt = 0;
 
   function refillAvailable() {
@@ -224,6 +229,7 @@
     if (refill.running || !refillAvailable()) return;
     if (needCount() <= 0) return;
     refill.running = true; refill.stopReq = false; refill.userStopped = false;
+    refill.resumable = false;
     if (fresh || !refill.page || refill.page <= currentPageNumber()) {
       refill.page = currentPageNumber() + 1;
       refill.readPages = 0; refill.added = 0;
@@ -234,7 +240,7 @@
   function maybeAutoRefill() {
     if (refill.userStopped || refill.running) return;
     if (!refillAvailable() || tempShowAll) return;
-    if (needCount() > 0) startRefill(true);
+    if (needCount() > 0) startRefill(false);   // 续读上次进度，避免重复请求已读页
   }
   function clearCooldownTimer() {
     if (refill.cooldownTimer) { clearTimeout(refill.cooldownTimer); refill.cooldownTimer = null; }
@@ -244,24 +250,25 @@
     refill.status = msg;
     renderRefillUI();
   }
-  function finishRefill(msg) {
+  function finishRefill(msg, resumable) {
     clearCooldownTimer();
     refill.running = false;
     refill.status = msg;
+    refill.resumable = !!resumable;   // 仅"中断可续"（手动停止/冷却中止/网络失败）才提供继续
     renderRefillUI();
   }
   function toggleRefill() {
     if (refill.running) {
-      refill.stopReq = true; refill.userStopped = true;
-      finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条）');
+      refill.stopReq = true; refill.userStopped = true; // 手动停止：不自动重开，但可点"继续"续读
+      finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条），可继续', true);
     } else {
       refill.userStopped = false;
-      startRefill(true);
+      startRefill(false);   // 续读上次进度；无进度/进度失效时内部自动重开
     }
   }
   function loop() {
     if (!refill.running || refill.waiting) return;
-    if (refill.stopReq) { finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条）'); return; }
+    if (refill.stopReq) { finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条），可继续', true); return; }
     if (tempShowAll) { finishRefill('临时显示全部中，补位已暂停'); return; }
     if (!settings.enabled || !settings.refill.enabled) { finishRefill('补位已关闭'); return; }
     var need = needCount();
@@ -271,16 +278,16 @@
     var wait = Math.max(0, lastFetchAt + settings.refill.intervalMs - Date.now());
     setRunning('读取第 ' + refill.page + ' 页中（已读 ' + refill.readPages + '，补入 ' + refill.added + '，还差 ' + need + '）' + (wait > 400 ? ' · 冷却 ' + Math.ceil(wait / 1000) + 's' : ''));
     setTimeout(function () {
-      if (!refill.running || refill.stopReq) { finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条）'); return; }
+      if (!refill.running || refill.stopReq) { finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条），可继续', true); return; }
       fetch(buildPageUrl(refill.page), { credentials: 'same-origin', cache: 'no-store' })
         .then(function (r) { return r.text(); })
         .then(function (txt) {
           lastFetchAt = Date.now();
-          if (!refill.running || refill.stopReq) { finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条）'); return; }
+          if (!refill.running || refill.stopReq) { finishRefill('已手动停止（已读 ' + refill.readPages + ' 页，补入 ' + refill.added + ' 条），可继续', true); return; }
           var cd = txt.match(COOLDOWN_RE);
           if (cd) {
             refill.cooldownFails++;
-            if (refill.cooldownFails > 3) { finishRefill('连续被站点冷却拒绝，已停止（可稍后点"继续"）'); return; }
+            if (refill.cooldownFails > 3) { finishRefill('连续被站点冷却拒绝，已停止（稍后可点"继续"续读）', true); return; }
             var secs = parseInt(cd[1], 10) + 1;
             setRunning('站点冷却：' + cd[1] + ' 秒后重试第 ' + refill.page + ' 页…');
             refill.waiting = true;
@@ -318,7 +325,7 @@
           apply();
           loop();
         })
-        .catch(function (e) { finishRefill('读取失败：' + (e && e.message ? e.message : e)); });
+        .catch(function (e) { finishRefill('读取失败：' + (e && e.message ? e.message : e) + '（可点"继续"重试）', true); });
     }, wait);
   }
 
@@ -511,8 +518,6 @@
       el('button', { class: 'shf-add', id: 'shf-rf-btn', text: '停止/继续' }),
       el('span', { class: 'shf-status', id: 'shf-rf-status' })
     ]));
-    panel.appendChild(el('div', { style: 'font-size:11px;color:#999;margin-top:2px;',
-      text: '仅同源读取 search.php 分页，遵守站点冷却（实测约 3 秒窗口）。' }));
 
     /* ---- 底部 ---- */
     var foot = el('div', { class: 'shf-foot' });
@@ -530,7 +535,6 @@
     });
     foot.appendChild(cnt);
     foot.appendChild(el('div', {}, [aTemp]));
-    foot.appendChild(el('div', { text: '规则仅存本机（GM 存储/localStorage）。除跨页补位读取本站分页外，无任何网络请求。' }));
     panel.appendChild(foot);
 
     root.appendChild(panel);
@@ -546,7 +550,7 @@
     var cb = document.getElementById('shf-rf-on');
     if (cb && document.activeElement !== cb) cb.checked = settings.refill.enabled;
     if (st) st.textContent = refill.status || (refillAvailable() ? '空闲' : '不可用');
-    if (bt) bt.textContent = refill.running ? '停止补位' : (refill.status ? '继续补位' : '开始补位');
+    if (bt) bt.textContent = refill.running ? '停止补位' : (refill.resumable ? '继续补位' : '开始补位');
     /* 列表下方提示行 */
     var l = listRoot();
     if (l) {
@@ -555,9 +559,11 @@
         if (!bar2) { bar2 = el('div', { id: BAR2_ID }); l.parentNode.insertBefore(bar2, l.nextSibling); }
         bar2.textContent = '';
         bar2.appendChild(el('span', { text: '补位：' + refill.status }));
-        var a = el('a', { text: refill.running ? '停止' : '继续' });
-        a.addEventListener('click', function () { toggleRefill(); });
-        bar2.appendChild(a);
+        if (refill.running || refill.resumable) {   // 仅进行中/可续读时才出链接，补满等终态不出死链
+          var a = el('a', { text: refill.running ? '停止' : '继续' });
+          a.addEventListener('click', function () { toggleRefill(); });
+          bar2.appendChild(a);
+        }
         bar2.classList.add('shf-show');
       } else if (bar2) {
         bar2.classList.remove('shf-show');
@@ -708,7 +714,7 @@
     countVisible: visibleCount,
     countRefilled: function () { return document.querySelectorAll('li[' + REFILL_ATTR + ']').length; },
     boards: function () { return resultItems().map(itemBoard).filter(Boolean); },
-    refillState: function () { return { running: refill.running, waiting: refill.waiting, status: refill.status, page: refill.page, added: refill.added, readPages: refill.readPages }; },
+    refillState: function () { return { running: refill.running, waiting: refill.waiting, status: refill.status, resumable: refill.resumable, page: refill.page, added: refill.added, readPages: refill.readPages }; },
     startRefill: function () { refill.userStopped = false; startRefill(true); },
     stopRefill: toggleRefill,
     destroy: destroy
